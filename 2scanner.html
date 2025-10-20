@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ماسح QR — تسجيل زيارات المستشفى (حفظ تلقائي)</title>
+
+<!-- ماسح QR متوافق مع الجوال والكمبيوتر -->
+<script src="https://unpkg.com/html5-qrcode@2.3.7/minified/html5-qrcode.min.js"></script>
+
+<style>
+  body{font-family:"Tajawal","Noto Kufi Arabic",system-ui,sans-serif;background:#f3fbf8;color:#083b2e;margin:0;padding:18px}
+  .wrap{max-width:820px;margin:auto}
+  h1{text-align:center;color:#0b5b3f}
+  .panel{background:#fff;padding:14px;border-radius:10px;box-shadow:0 6px 18px rgba(0,0,0,.06);margin-bottom:12px}
+  label{display:block;margin:6px 0 4px}
+  input{width:100%;padding:10px;border-radius:8px;border:1px solid #dbeee6}
+  .row{display:flex;gap:10px}
+  .row>*{flex:1}
+  button{background:#0b6b46;color:#fff;border:0;padding:10px 14px;border-radius:8px;cursor:pointer;font-weight:800}
+  .btn-ghost{background:#fff;color:#0b6b46;border:1px solid #cfe9df}
+  .status{margin-top:8px;font-weight:700}
+  #reader{width:100%;min-height:260px;background:#000;border-radius:8px;overflow:hidden}
+  .pill{display:inline-block;padding:6px 10px;border-radius:999px;font-weight:800}
+  .pill.ok{background:#e8f7ef;color:#0a7d55;border:1px solid #bfe7d2}
+  .pill.bad{background:#ffecec;color:#b21b1b;border:1px solid #ffcccc}
+  table{width:100%;border-collapse:collapse;margin-top:8px}
+  th,td{padding:8px;border-bottom:1px solid #eee;text-align:left}
+  .small{font-size:13px;color:#666}
+  .muted{color:#777}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ماسح QR — تسجيل زيارات المستشفى</h1>
+
+  <div class="panel" id="setup">
+    <label>اسم المستشفى</label>
+    <input id="hospital" placeholder="اكتب اسم المستشفى هنا">
+
+    <div class="muted" id="todayInfo" style="margin-top:6px"></div>
+
+    <div style="margin-top:10px" class="row">
+      <button id="startScan">🔍 بدء المسح بالكاميرا</button>
+      <button id="stopScan" class="btn-ghost">⛔ إيقاف المسح</button>
+    </div>
+
+    <div id="status" class="status"></div>
+  </div>
+
+  <div class="panel">
+    <div id="reader"></div>
+    <div class="small" style="margin-top:8px">إذا لم تعمل الكاميرا: استخدم Chrome/Edge على الموبايل واسمح بالوصول للكاميرا.</div>
+  </div>
+
+  <div class="panel" id="resultPanel" style="display:none">
+    <h3>تفاصيل البطاقة</h3>
+    <div id="statePill" class="pill" style="display:none"></div>
+    <table>
+      <tr><th>الاسم الكامل</th><td id="r_name">—</td></tr>
+      <tr><th>رقم البطاقة</th><td id="r_card">—</td></tr>
+      <tr><th>تاريخ الانتهاء</th><td id="r_exp">—</td></tr>
+      <tr><th>نص QR كامل</th><td id="r_raw" class="small">—</td></tr>
+    </table>
+
+    <div class="muted" style="margin-top:6px">تم حفظ الزيارة تلقائيًا بتاريخ: <b id="visitDateText"></b></div>
+
+    <div style="margin-top:10px" class="row">
+      <button id="scanAgain" class="btn-ghost">🔄 مسح آخر</button>
+    </div>
+
+    <div id="saveStatus" class="status"></div>
+  </div>
+</div>
+
+<script>
+/* ===== رابط الويب آب (Apps Script) ===== */
+const API_URL = "https://script.google.com/macros/s/AKfycby8mPCuq03OQa515BxUeF_AJilz4GdkLQkCchc4kGxuGvME3FXTrbq8ib6r9kHO7jKzBw/exec";
+
+/* ===== أدوات ===== */
+const $ = (id)=>document.getElementById(id);
+const todayISO = ()=>{ const d=new Date(); const m=("0"+(d.getMonth()+1)).slice(-2); const day=("0"+d.getDate()).slice(-2); return `${d.getFullYear()}-${m}-${day}`; };
+const parseDate = (s)=>{ // يحاول قراءة تواريخ مثل 2025-01-31 أو 31/01/2025
+  if(!s) return null;
+  // ISO
+  if(/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(s+"T00:00:00");
+  // dd/mm/yyyy
+  const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if(m){ const [_,d,mo,y]=m; return new Date(`${y}-${("0"+mo).slice(-2)}-${("0"+d).slice(-2)}T00:00:00`); }
+  // كملاذ أخير:
+  const t = Date.parse(s);
+  return isNaN(t)? null : new Date(t);
+};
+
+const readerId = "reader";
+const statusEl = $("status");
+const saveStatus = $("saveStatus");
+const resultPanel = $("resultPanel");
+const pill = $("statePill");
+
+let html5QrcodeScanner = null;
+let lastScanned = null;
+
+const today = todayISO();
+$("todayInfo").textContent = `تاريخ الزيارة (تلقائي): ${today}`;
+$("visitDateText").textContent = today;
+
+function showStatus(txt, color="#0b6b46"){ statusEl.textContent = txt; statusEl.style.color = color; }
+
+/* بدء المسح */
+$("startScan").addEventListener('click', async ()=>{
+  const hospital = $("hospital").value.trim();
+  if(!hospital){
+    showStatus("⚠️ الرجاء إدخال اسم المستشفى أولاً","crimson"); return;
+  }
+  showStatus("جاري تشغيل الكاميرا..."); resultPanel.style.display='none'; saveStatus.textContent=''; pill.style.display='none';
+  if(html5QrcodeScanner) try{ await html5QrcodeScanner.clear(); }catch(e){}
+  html5QrcodeScanner = new Html5Qrcode(readerId,false);
+  const config = { fps: 10, qrbox: { width: 280, height: 280 } };
+  try{
+    await html5QrcodeScanner.start({ facingMode: "environment" }, config, onScan, ()=>{});
+    showStatus("الكاميرا تعمل — قرب الكود.");
+  }catch(err){
+    showStatus("فشل تشغيل الكاميرا: " + err, "crimson");
+  }
+});
+
+/* إيقاف المسح */
+$("stopScan").addEventListener('click', async ()=>{
+  if(html5QrcodeScanner){
+    await html5QrcodeScanner.stop(); await html5QrcodeScanner.clear(); html5QrcodeScanner=null;
+  }
+  showStatus("المسح مُوقوف.");
+});
+
+/* معالجة نتيجة المسح (حفظ تلقائي) */
+let savingLock = false;
+async function onScan(decodedText){
+  if(savingLock) return; // امنع التكرار
+  savingLock = true;
+
+  if(html5QrcodeScanner){ html5QrcodeScanner.pause(true); }
+  const {name, phone, card, issue, expiry, status, raw} = parseQR(decodedText);
+
+  // عرض
+  $("r_name").textContent = name || "غير معروف";
+  $("r_card").textContent = card || "غير معروف";
+  $("r_raw").textContent  = raw;
+
+  let expStr = expiry || "غير معروف";
+  const expDate = parseDate(expiry);
+  if(expDate) expStr = expDate.toLocaleDateString('ar-EG');
+  $("r_exp").textContent = expStr;
+
+  // تحديد حالة البطاقة: فعالة لو النص فيه "فعالة" و الانتهاء >= اليوم
+  const isActiveByText = /فعال/i.test(status || "") || /فعالة/.test(status || "");
+  const activeByDate = (expDate && (expDate >= new Date(today+"T00:00:00")));
+  const isActive = (isActiveByText && activeByDate) || (isActiveByText && !expDate) || (activeByDate && !status);
+
+  pill.style.display = "inline-block";
+  if(isActive){
+    pill.className = "pill ok";
+    pill.textContent = "البطاقة: فعّالة ✅";
+  }else{
+    pill.className = "pill bad";
+    pill.textContent = "البطاقة: غير فعّالة أو منتهية ❌";
+  }
+
+  resultPanel.style.display='block';
+  saveStatus.textContent = "⏳ حفظ تلقائي...";
+  saveStatus.style.color = "#0b6b46";
+
+  // حفظ تلقائي في الشيت بالترتيب المطلوب
+  const hospital = $("hospital").value.trim();
+  const payload = {
+    hospital: hospital,
+    visitDate: today,           // تاريخ الزيارة اليوم تلقائيًا
+    cardName: name || "",
+    cardNumber: card || "",
+    rawQR: raw || ""
+  };
+
+  try{
+    const res = await fetch(API_URL, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const j = await res.json();
+    if(j && j.success){
+      saveStatus.textContent = "✅ تم الحفظ تلقائيًا في الشيت";
+      saveStatus.style.color = "#0b6b46";
+    }else{
+      saveStatus.textContent = "❌ فشل الحفظ: " + (j && j.message ? j.message : "خطأ غير معروف");
+      saveStatus.style.color = "crimson";
+    }
+  }catch(err){
+    saveStatus.textContent = "⚠️ خطأ اتصال: " + err;
+    saveStatus.style.color = "crimson";
+  }
+
+  savingLock = false;
+}
+
+/* parsing لحقول الـQR كما تولّدها بطاقتك */
+function parseQR(raw){
+  const pick = (label)=>{ const re=new RegExp(label+"\\s*[:\\-]\\s*([^|\\n\\r]+)","i"); const m=raw.match(re); return m?m[1].trim():""; };
+  const name   = pick("الاسم الكامل") || pick("Name");
+  const phone  = pick("رقم الهاتف")  || pick("Phone");
+  const card   = pick("رقم البطاقة") || pick("Card") || (raw.match(/\b(4\d{11,13}|4000\d{8,10}|\d{10,16})\b/)||[""])[0];
+  const issue  = pick("تاريخ الإصدار") || pick("Issue");
+  const expiry = pick("تاريخ الانتهاء") || pick("Expiry");
+  const status = pick("حالة البطاقة") || pick("Status");
+  return { name, phone, card, issue, expiry, status, raw };
+}
+
+/* مسح آخر */
+$("scanAgain").addEventListener('click', async ()=>{
+  resultPanel.style.display='none'; saveStatus.textContent=''; pill.style.display='none';
+  if(html5QrcodeScanner){ html5QrcodeScanner.resume(); }
+});
+</script>
+</body>
+</html>
